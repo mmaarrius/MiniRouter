@@ -46,6 +46,9 @@ struct arp_table_entry {
     uint8_t mac[6];
 };
 
+struct arp_table_entry* get_mac_entry(uint32_t given_ip, struct arp_table_entry *mac_table,
+int mac_table_len);
+
 char *get_interface_ip(int interface);
 
 /**
