@@ -10,6 +10,11 @@
 #define ROUTER_NUM_INTERFACES 3
 
 
+#define MAC_LENGTH 6
+#define IP_LENGTH 4
+#define ARP_TABLE_LENGTH 256
+
+
 /*
  * @brief Sends a packet on a specific interface.
  *

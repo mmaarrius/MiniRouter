@@ -7,8 +7,11 @@
 #include "lib.h"
 #include "lpm.h"
 
-#define MAC_LENGTH 6
-#define IP_LENGTH 4
+void fill_arp_header(struct arp_hdr *arp_h, uint16_t hw_type, uint16_t proto_type, uint8_t hw_len,
+uint8_t proto_len, uint16_t opcode, uint8_t shwa[6], uint32_t sprotoa, uint8_t thwa[6], uint32_t tprotoa);
+void fill_ethernet_header(struct ether_hdr *eth_h, uint8_t dhost[MAC_LENGTH], uint8_t shost[MAC_LENGTH], uint16_t type);
+void fill_ip_header(struct ip_hdr *ip_h, uint8_t ihl, uint8_t ver, uint8_t tos, uint16_t tot_len,
+uint16_t id, uint16_t frag, uint8_t ttl, uint8_t proto, uint32_t source_addr, uint32_t dest_addr);
 
 int main(int argc, char *argv[])
 {
@@ -24,35 +27,38 @@ int main(int argc, char *argv[])
 	// Create the tree table for faster LPM
 	Node *rtable_tree = create_rtable_tree(rtable, table_size);
 
-	// Allocate space for headers
-	struct ether_hdr *eth_hdr = calloc(1, sizeof(struct ether_hdr));
-	struct ip_hdr *iphdr = calloc(1, sizeof(struct ip_hdr));
-	struct arp_table_entry *atable = calloc(1000, sizeof(struct arp_table_entry));
-	size_t arp_len = parse_arp_table("arp_table.txt", atable);
+	// ARP table
+	struct arp_table_entry *arp_table = calloc(ARP_TABLE_LENGTH, sizeof(struct arp_table_entry));
+	size_t arp_table_len = 0;
+	
+	// Create a queue for packets waiting for ARP reply
+	queue router_queue = create_queue();
 
 	while (1) {
-		size_t interface;
+		size_t recv_interf;
 		size_t len;
 
-		interface = recv_from_any_link(buf, &len);
-		DIE(interface < 0, "recv_from_any_links");
+		recv_interf = recv_from_any_link(buf, &len);
+		DIE(recv_interf < 0, "recv_from_any_links");
 
-		//printf("Packet received!\n");
+		char *recv_interf_ip = get_interface_ip(recv_interf);
+		uint32_t recv_interf_ip_bin;
+		inet_pton(AF_INET, recv_interf_ip, &recv_interf_ip_bin);
 
 		// Extract ethernet header
-		memmove(eth_hdr, buf, sizeof(struct ether_hdr));
+		struct ether_hdr *eth_hdr = (struct ether_hdr *)buf;
 
 		/* If the destination mac from ethernet header doesn't match with
 			the current mac address of interface or with the broadcast address
 			means that this is not the destination */
-		uint8_t interface_mac[6];
+		uint8_t recv_interf_mac[6];
 		uint8_t brd_addr[6];
 		memset(brd_addr, 0xFF, 6);
-		get_interface_mac(interface, interface_mac);
+		get_interface_mac(recv_interf, recv_interf_mac);
 
-		if (memcmp(interface_mac, eth_hdr->ethr_dhost, 6) != 0
-			&& memcmp(eth_hdr->ethr_dhost, brd_addr, 6) != 0) {
-			printf("Dropped packet! This is not the destination router.\n");
+		if ((memcmp(eth_hdr->ethr_dhost, recv_interf_mac, MAC_LENGTH) != 0)
+			&& (memcmp(eth_hdr->ethr_dhost, brd_addr, MAC_LENGTH) != 0)) {
+			printf("Dropped packet. Wrong destination MAC!\n");
 			continue;
 		}
 
@@ -63,11 +69,11 @@ int main(int argc, char *argv[])
 			continue;
 		}
 
-		// Extract IP header
-		memmove(iphdr, buf + sizeof(struct ether_hdr), sizeof(struct ip_hdr));
-
 		// Process IPv4 packet
 		if (eth_hdr->ethr_type == htons(ETHERTYPE_IPV4)) {
+			// Extract IP header
+			struct ip_hdr *iphdr = (struct ip_hdr *)(buf + sizeof(struct ether_hdr));
+			
 			// Checksum
 			if (checksum((uint16_t *)iphdr, sizeof(struct ip_hdr)) != 0) {
 				printf("Dropped packet. Wrong checksum!\n");
@@ -83,37 +89,163 @@ int main(int argc, char *argv[])
 			}
 
 			// Find the next hop in the route table
-			int route_idx = find_route(rtable_tree, iphdr->dest_addr);
-			if (route_idx < 0) {
+			struct route_table_entry *route_entry = find_route(rtable_tree, iphdr->dest_addr, rtable);
+			if (route_entry == NULL) {
 				printf("Dropped packet. Route not found.\n");
 				continue;
 			}
 
 			// The interface that will send the packet
-			size_t source_interface = rtable[route_idx].interface;
+			size_t sender_interf = route_entry->interface;
 
 			// Calculate the new checksum
 			iphdr->checksum = 0;
 			iphdr->checksum = htons(checksum((uint16_t *)iphdr, sizeof(struct ip_hdr)));
 
 			// Rewrite Ethernet header
-			uint8_t smac[MAC_LENGTH];
-			get_interface_mac(source_interface, smac);
-			memmove(eth_hdr->ethr_shost, smac, MAC_LENGTH);
+			uint8_t sender_interf_mac[MAC_LENGTH];
+			get_interface_mac(sender_interf, sender_interf_mac);
+			memmove(eth_hdr->ethr_shost, sender_interf_mac, MAC_LENGTH);
 
-			struct arp_table_entry *arp_entry = get_mac_entry(rtable[route_idx].next_hop, atable, arp_len);
+			// Get the MAC address of the next hop from ARP table
+			struct arp_table_entry *arp_entry = get_mac_entry(route_entry->next_hop, arp_table, arp_table_len);
 
 			if (arp_entry == NULL) {
-				printf("Dropped packet. ARP entry not found for next_hop.\n");
+				/* Found the MAC address with ARP Request */
+				// Ethernet header of the request
+				uint8_t *req_packet = calloc(1, sizeof(struct ether_hdr) + sizeof(struct arp_hdr));
+				struct ether_hdr *eth_hdr_req = (struct ether_hdr *)req_packet;
+				fill_ethernet_header(eth_hdr_req, brd_addr, sender_interf_mac, ETHERTYPE_ARP);
+
+				// ARP header of the request
+				struct arp_hdr *arp_req = (struct arp_hdr *)(req_packet + sizeof(struct ether_hdr));
+				uint32_t sender_interf_ip;
+				inet_pton(AF_INET, get_interface_ip(sender_interf), &sender_interf_ip);
+
+				fill_arp_header(arp_req, 1, ETHERTYPE_IPV4, MAC_LENGTH, IP_LENGTH,
+				1, sender_interf_mac, sender_interf_ip, brd_addr, route_entry->next_hop);
+
+				// Add the IPv4 packet to queue and wait
+				char *buf_copy = malloc(MAX_PACKET_LEN);
+				memcpy(buf_copy, buf, len);
+				queue_enq(router_queue, buf_copy);
+
+
+				// Send the ARP Request
+				send_to_link(sizeof(struct ether_hdr) + sizeof(struct arp_hdr), (char *)req_packet, sender_interf);
 				continue;
 			}
-			memmove((void *)eth_hdr->ethr_dhost, (const void *)arp_entry->mac, MAC_LENGTH);
-			
-			memcpy(buf, eth_hdr, sizeof(struct ether_hdr));
-			memcpy(buf + sizeof(struct ether_hdr), iphdr, sizeof(struct ip_hdr));
 
-			send_to_link(len, buf, source_interface);
+			memmove((void *)eth_hdr->ethr_dhost, (const void *)arp_entry->mac, MAC_LENGTH);
+
+			send_to_link(len, buf, sender_interf);
+		}
+		// Process ARP packet
+		else if (eth_hdr->ethr_type == htons(ETHERTYPE_ARP)) {
+			// Extract ARP header
+			struct arp_hdr *arphdr = (struct arp_hdr *)(buf + sizeof(struct ether_hdr));
+
+			// Handle ARP Request 
+			if (arphdr->opcode == htons(1)) {
+				// Ignore the packet if the dest ip doesn't match with its ip
+				if (arphdr->tprotoa != recv_interf_ip_bin) {
+					printf("Dropped packet! ARP packet IP doesn't match.\n");
+					continue;
+				}
+				
+				/* Modify packet and send ARP Reply*/
+				// Modify Ethernet
+				fill_ethernet_header(eth_hdr, eth_hdr->ethr_shost, recv_interf_mac, ETHERTYPE_ARP);
+
+				// Modify ARP
+				uint32_t host_ip = arphdr->sprotoa;
+				uint8_t host_mac[6];
+				memmove(host_mac, arphdr->shwa, MAC_LENGTH);
+
+				fill_arp_header(arphdr, 1, ETHERTYPE_IPV4, MAC_LENGTH, IP_LENGTH,
+				2, recv_interf_mac, recv_interf_ip_bin, host_mac, host_ip);
+
+				// Send the packet
+				send_to_link(len, buf, recv_interf);
+				continue;
+			}
+			// Handle ARP Reply
+			else if (arphdr->opcode == htons(2)) {
+				// Add the entry to ARP table
+				if (arp_table_len < ARP_TABLE_LENGTH) {
+					arp_table[arp_table_len].ip = arphdr->sprotoa;
+					memmove(arp_table[arp_table_len].mac, arphdr->shwa, MAC_LENGTH);
+					arp_table_len++;
+				}
+
+				// Check if there is a packet in queue waiting for this ARP reply
+				if (!queue_empty(router_queue)) {
+					char *queued_packet = queue_deq(router_queue);
+					struct ether_hdr *queued_eth_hdr = (struct ether_hdr *)queued_packet;
+					struct ip_hdr *queued_iphdr = (struct ip_hdr *)(queued_packet + sizeof(struct ether_hdr));
+
+					/* Now the IPv4 packet can be transmitted */
+					struct route_table_entry *route_entry = find_route(rtable_tree, queued_iphdr->dest_addr, rtable);
+					
+					// Rewrite Ethernet header
+					uint8_t sender_interf_mac[MAC_LENGTH];
+					get_interface_mac(route_entry->interface, sender_interf_mac);
+					memmove(queued_eth_hdr->ethr_shost, sender_interf_mac, MAC_LENGTH);
+					memmove(queued_eth_hdr->ethr_dhost, arp_table[arp_table_len - 1].mac, MAC_LENGTH);
+
+					// The IPv4 was modified when it was enqueued, so doesn't need to be modified again
+					
+					send_to_link(ntohs(queued_iphdr->tot_len) + sizeof(struct ether_hdr), queued_packet, route_entry->interface);
+					free(queued_packet);
+				}
+			}
 		}
 	}
+}
+
+
+// --------------------------------------------------------------------
+/**
+ * Fill the the header with all the necessary fields. The header must to be allocated.
+ */
+void fill_arp_header(struct arp_hdr *arp_h, uint16_t hw_type, uint16_t proto_type, uint8_t hw_len,
+					uint8_t proto_len, uint16_t opcode, uint8_t shwa[6], uint32_t sprotoa, uint8_t thwa[6], uint32_t tprotoa) {
+	arp_h->hw_type = htons(hw_type);
+	arp_h->hw_len = hw_len;
+	arp_h->proto_type = htons(proto_type);
+	arp_h->proto_len = proto_len;
+	arp_h->opcode = htons(opcode);
+	memmove(arp_h->shwa, shwa, MAC_LENGTH);
+	arp_h->sprotoa = sprotoa;
+	memmove(arp_h->thwa, thwa, MAC_LENGTH);
+	arp_h->tprotoa = tprotoa;
+}
+
+// --------------------------------------------------------------------
+/**
+ * Fill the ethernet header with all the necessary fields. The header must to be allocated.
+ */
+void fill_ethernet_header(struct ether_hdr *eth_h, uint8_t dhost[MAC_LENGTH], uint8_t shost[MAC_LENGTH], uint16_t type) {
+	memmove(eth_h->ethr_dhost, dhost, MAC_LENGTH);
+	memmove(eth_h->ethr_shost, shost, MAC_LENGTH);
+	eth_h->ethr_type = htons(type);
+}
+
+// --------------------------------------------------------------------
+/**
+ * Fill the ip header with all the necessary fields. The header must to be allocated.
+ */
+void fill_ip_header(struct ip_hdr *ip_h, uint8_t ihl, uint8_t ver, uint8_t tos, uint16_t tot_len,
+					uint16_t id, uint16_t frag, uint8_t ttl, uint8_t proto, uint32_t source_addr, uint32_t dest_addr) {
+	ip_h->ihl = ihl;
+	ip_h->ver = ver;
+	ip_h->tos = tos;
+	ip_h->tot_len = htons(tot_len);
+	ip_h->id = htons(id);
+	ip_h->frag = htons(frag);
+	ip_h->ttl = ttl;
+	ip_h->proto = proto;
+	ip_h->source_addr = source_addr;
+	ip_h->dest_addr = dest_addr;
 }
 

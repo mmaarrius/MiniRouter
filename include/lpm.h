@@ -14,6 +14,6 @@ typedef struct Node {
 Node* create_rtable_tree(struct route_table_entry* rtable, int len);
 
 /* Return the index from the routing table using LPM */
-int find_route(Node *root, uint32_t dest_ip);
+struct route_table_entry* find_route(Node *root, uint32_t dest_ip, struct route_table_entry* table);
 
 #endif
