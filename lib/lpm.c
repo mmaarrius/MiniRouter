@@ -57,22 +57,25 @@ struct route_table_entry* find_route(Node *root, uint32_t dest_ip, struct route_
     Node *curr = root;
     dest_ip = ntohl(dest_ip);
     int last_idx = -1;
+
     for (int i = 0; i < 32; i++) {
         if (curr->table_entry_idx != -1) {
             last_idx = curr->table_entry_idx;
         }
         uint8_t bit = (dest_ip >> (31 - i)) & 1;
         if (bit == 0) {
-            if (curr->left == NULL) {
-                break;
-            }
+            if (curr->left == NULL) break;
             curr = curr->left;
         } else {
-            if (curr->right == NULL) {
-                break;
-            }
+            if (curr->right == NULL) break;
             curr = curr->right;
         }
     }
+
+    if (curr->table_entry_idx != -1) {
+        last_idx = curr->table_entry_idx;
+    }
+
+    if (last_idx == -1) return NULL;
     return &table[last_idx];
 }

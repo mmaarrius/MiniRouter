@@ -11,7 +11,8 @@ void fill_arp_header(struct arp_hdr *arp_h, uint16_t hw_type, uint16_t proto_typ
 uint8_t proto_len, uint16_t opcode, uint8_t shwa[6], uint32_t sprotoa, uint8_t thwa[6], uint32_t tprotoa);
 void fill_ethernet_header(struct ether_hdr *eth_h, uint8_t dhost[MAC_LENGTH], uint8_t shost[MAC_LENGTH], uint16_t type);
 void fill_ip_header(struct ip_hdr *ip_h, uint8_t ihl, uint8_t ver, uint8_t tos, uint16_t tot_len,
-uint16_t id, uint16_t frag, uint8_t ttl, uint8_t proto, uint32_t source_addr, uint32_t dest_addr);
+uint16_t id, uint16_t frag, uint8_t ttl, uint8_t proto, uint16_t checksum, uint32_t source_addr, uint32_t dest_addr);
+void* create_icmp_response(void* ipv4_pkt, struct route_table_entry *rtable_entry, uint8_t mcode, uint8_t mtype);
 
 int main(int argc, char *argv[])
 {
@@ -80,20 +81,74 @@ int main(int argc, char *argv[])
 				continue;
 			}
 
+			
 			// TTL
 			if (iphdr->ttl <= 1) {
-				// TODO: handle ttl
+				// The packet is dropped, but we need to send an ICMP response to the source
+				struct route_table_entry *route_entry = find_route(rtable_tree, iphdr->source_addr, rtable);
+				if (route_entry == NULL) {
+					printf("Dropped packet. Route not found for ICMP response.\n");
+					continue;
+				}
+				void *icmp_pkt = create_icmp_response(buf, route_entry, 0, 11);
+				struct ip_hdr *icmp_ip_hdr = (struct ip_hdr *)((uint8_t *)icmp_pkt + sizeof(struct ether_hdr));
+				struct route_table_entry *icmp_route_entry = find_route(rtable_tree, icmp_ip_hdr->dest_addr, rtable);
+				send_to_link(ntohs(icmp_ip_hdr->tot_len) + sizeof(struct ether_hdr), (char *)icmp_pkt, icmp_route_entry->interface);
+				free(icmp_pkt);
 				continue;
 			} else {
 				iphdr->ttl--;
 			}
 
+			if (iphdr->dest_addr == recv_interf_ip_bin && iphdr->proto == 1) {
+				// The packet is for the router and is ICMP, so we need to send an ICMP response
+				struct icmp_hdr *orig_icmp = (struct icmp_hdr *)((uint8_t *)iphdr + sizeof(struct ip_hdr));
+				uint16_t icmp_data_len = ntohs(iphdr->tot_len) - sizeof(struct ip_hdr);
+
+				void *new_pkt = calloc(1, sizeof(struct ether_hdr) + sizeof(struct ip_hdr) + icmp_data_len);
+
+				// Ethernet
+				struct ether_hdr *new_eth = (struct ether_hdr *)new_pkt;
+				fill_ethernet_header(new_eth, eth_hdr->ethr_shost, eth_hdr->ethr_dhost, ETHERTYPE_IPV4);
+
+				// IP
+				struct ip_hdr *new_ip = (struct ip_hdr *)((uint8_t *)new_pkt + sizeof(struct ether_hdr));
+				uint32_t router_ip;
+				inet_pton(AF_INET, get_interface_ip(recv_interf), &router_ip);
+				fill_ip_header(new_ip, 5, 4, 0, sizeof(struct ip_hdr) + icmp_data_len, 0, 0, 64, 1, 0, recv_interf_ip_bin, iphdr->source_addr);
+				new_ip->checksum = htons(checksum((uint16_t *)new_ip, sizeof(struct ip_hdr)));
+
+				// ICMP
+				struct icmp_hdr *new_icmp = (struct icmp_hdr *)((uint8_t *)new_ip + sizeof(struct ip_hdr));
+				memmove(new_icmp, orig_icmp, icmp_data_len);
+				new_icmp->mtype = 0;
+				new_icmp->mcode = 0;
+				new_icmp->check = 0;
+				new_icmp->check = htons(checksum((uint16_t *)new_icmp, icmp_data_len));
+
+				send_to_link(sizeof(struct ether_hdr) + sizeof(struct ip_hdr) + icmp_data_len, (char *)new_pkt, recv_interf);
+				free(new_pkt);
+				continue;
+			}
+
 			// Find the next hop in the route table
 			struct route_table_entry *route_entry = find_route(rtable_tree, iphdr->dest_addr, rtable);
 			if (route_entry == NULL) {
-				printf("Dropped packet. Route not found.\n");
+				struct route_table_entry *route_entry = find_route(rtable_tree, iphdr->source_addr, rtable);
+				if (route_entry == NULL) {
+					printf("Dropped packet. Route not found for ICMP response.\n");	
+					continue;
+				}
+				void *icmp_pkt = create_icmp_response(buf, route_entry, 0, 3);
+				struct ip_hdr *icmp_ip_hdr = (struct ip_hdr *)((uint8_t *)icmp_pkt + sizeof(struct ether_hdr));
+				struct route_table_entry *icmp_route_entry = find_route(rtable_tree, icmp_ip_hdr->dest_addr, rtable);
+				send_to_link(ntohs(icmp_ip_hdr->tot_len) + sizeof(struct ether_hdr), (char *)icmp_pkt, icmp_route_entry->interface);
+				free(icmp_pkt);
 				continue;
 			}
+
+
+			
 
 			// The interface that will send the packet
 			size_t sender_interf = route_entry->interface;
@@ -236,7 +291,7 @@ void fill_ethernet_header(struct ether_hdr *eth_h, uint8_t dhost[MAC_LENGTH], ui
  * Fill the ip header with all the necessary fields. The header must to be allocated.
  */
 void fill_ip_header(struct ip_hdr *ip_h, uint8_t ihl, uint8_t ver, uint8_t tos, uint16_t tot_len,
-					uint16_t id, uint16_t frag, uint8_t ttl, uint8_t proto, uint32_t source_addr, uint32_t dest_addr) {
+					uint16_t id, uint16_t frag, uint8_t ttl, uint8_t proto, uint16_t checksum, uint32_t source_addr, uint32_t dest_addr) {
 	ip_h->ihl = ihl;
 	ip_h->ver = ver;
 	ip_h->tos = tos;
@@ -245,7 +300,49 @@ void fill_ip_header(struct ip_hdr *ip_h, uint8_t ihl, uint8_t ver, uint8_t tos, 
 	ip_h->frag = htons(frag);
 	ip_h->ttl = ttl;
 	ip_h->proto = proto;
+	ip_h->checksum = htons(checksum);
 	ip_h->source_addr = source_addr;
 	ip_h->dest_addr = dest_addr;
 }
+
+// --------------------------------------------------------------------
+/**
+ * Create an ICMP response packet based on the received IPv4 packet and the route entry. The caller is responsible to free the allocated memory for the new packet.
+ */
+void* create_icmp_response(void* ipv4_pkt, struct route_table_entry *rtable_entry, uint8_t mcode, uint8_t mtype) {
+	struct ether_hdr *old_eth_hdr = (struct ether_hdr *)ipv4_pkt;
+	struct ip_hdr *old_ip_hdr = (struct ip_hdr*)(ipv4_pkt + sizeof(struct ether_hdr));
+
+	void *new_icmp_pkt = calloc(1, sizeof(struct ether_hdr) + sizeof(struct ip_hdr) + sizeof(struct icmp_hdr) + 8);
+
+	// Set the ethernet header
+	struct ether_hdr* new_eth = (struct ether_hdr* )new_icmp_pkt;
+	int sender_interf = rtable_entry->interface;
+	fill_ethernet_header(new_eth, old_eth_hdr->ethr_shost, old_eth_hdr->ethr_dhost, ETHERTYPE_IPV4);
+
+	// Set ipv4 header
+	struct ip_hdr *new_ip_hdr = (struct ip_hdr *)((uint8_t *)new_icmp_pkt + sizeof(struct ether_hdr));
+	uint32_t sender_interf_ip;
+	inet_pton(AF_INET, get_interface_ip(sender_interf), &sender_interf_ip);
+	fill_ip_header(new_ip_hdr, 5, 4, 0, sizeof(struct ip_hdr) + sizeof(struct icmp_hdr) + 8, 4, 0, 64, 1, 0, sender_interf_ip, old_ip_hdr->source_addr);
+	new_ip_hdr->checksum = htons(checksum((uint16_t *)new_ip_hdr, sizeof(struct ip_hdr)));
+
+	printf("Ip fields: src: %x, dst: %x, proto: %d, header_length: %d\n", new_ip_hdr->source_addr, new_ip_hdr->dest_addr, new_ip_hdr->proto, ntohs(new_ip_hdr->tot_len));
+	printf("Size of struct ip_hdr: %lu\n", sizeof(struct ip_hdr));
+
+	// Set icmp header
+	struct icmp_hdr *new_icmp_hdr = (struct icmp_hdr *)(((uint8_t *)new_ip_hdr) + sizeof(struct ip_hdr));
+	new_icmp_hdr->mcode = mcode;
+	new_icmp_hdr->mtype = mtype;
+	new_icmp_hdr->check = 0;
+	memmove((uint8_t *)new_icmp_hdr + sizeof(struct icmp_hdr), old_ip_hdr, 8);
+
+	new_icmp_hdr->check = htons(checksum((uint16_t *)new_icmp_hdr, sizeof(struct icmp_hdr) + 8));
+
+	return (void *)new_icmp_pkt;
+}
+
+
+
+
 
