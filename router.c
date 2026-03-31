@@ -59,14 +59,12 @@ int main(int argc, char *argv[])
 
 		if ((memcmp(eth_hdr->ethr_dhost, recv_interf_mac, MAC_LENGTH) != 0)
 			&& (memcmp(eth_hdr->ethr_dhost, brd_addr, MAC_LENGTH) != 0)) {
-			printf("Dropped packet. Wrong destination MAC!\n");
 			continue;
 		}
 
 		// Check the protocol type
 		if (eth_hdr->ethr_type != htons(ETHERTYPE_IPV4) 
 			&& eth_hdr->ethr_type != htons(ETHERTYPE_ARP)) {
-			printf("Dropped packed. Wrong protocols!\n");
 			continue;
 		}
 
@@ -79,25 +77,6 @@ int main(int argc, char *argv[])
 			if (checksum((uint16_t *)iphdr, sizeof(struct ip_hdr)) != 0) {
 				printf("Dropped packet. Wrong checksum!\n");
 				continue;
-			}
-
-			
-			// TTL
-			if (iphdr->ttl <= 1) {
-				// The packet is dropped, but we need to send an ICMP response to the source
-				struct route_table_entry *route_entry = find_route(rtable_tree, iphdr->source_addr, rtable);
-				if (route_entry == NULL) {
-					printf("Dropped packet. Route not found for ICMP response.\n");
-					continue;
-				}
-				void *icmp_pkt = create_icmp_response(buf, route_entry, 0, 11);
-				struct ip_hdr *icmp_ip_hdr = (struct ip_hdr *)((uint8_t *)icmp_pkt + sizeof(struct ether_hdr));
-				struct route_table_entry *icmp_route_entry = find_route(rtable_tree, icmp_ip_hdr->dest_addr, rtable);
-				send_to_link(ntohs(icmp_ip_hdr->tot_len) + sizeof(struct ether_hdr), (char *)icmp_pkt, icmp_route_entry->interface);
-				free(icmp_pkt);
-				continue;
-			} else {
-				iphdr->ttl--;
 			}
 
 			if (iphdr->dest_addr == recv_interf_ip_bin && iphdr->proto == 1) {
@@ -130,6 +109,27 @@ int main(int argc, char *argv[])
 				free(new_pkt);
 				continue;
 			}
+
+			
+			// TTL
+			if (iphdr->ttl <= 1) {
+				// The packet is dropped, but we need to send an ICMP response to the source
+				struct route_table_entry *route_entry = find_route(rtable_tree, iphdr->source_addr, rtable);
+				if (route_entry == NULL) {
+					printf("Dropped packet. Route not found for ICMP response.\n");
+					continue;
+				}
+				void *icmp_pkt = create_icmp_response(buf, route_entry, 0, 11);
+				struct ip_hdr *icmp_ip_hdr = (struct ip_hdr *)((uint8_t *)icmp_pkt + sizeof(struct ether_hdr));
+				struct route_table_entry *icmp_route_entry = find_route(rtable_tree, icmp_ip_hdr->dest_addr, rtable);
+				send_to_link(ntohs(icmp_ip_hdr->tot_len) + sizeof(struct ether_hdr), (char *)icmp_pkt, icmp_route_entry->interface);
+				free(icmp_pkt);
+				continue;
+			} else {
+				iphdr->ttl--;
+			}
+
+			
 
 			// Find the next hop in the route table
 			struct route_table_entry *route_entry = find_route(rtable_tree, iphdr->dest_addr, rtable);
@@ -194,6 +194,7 @@ int main(int argc, char *argv[])
 			memmove((void *)eth_hdr->ethr_dhost, (const void *)arp_entry->mac, MAC_LENGTH);
 
 			send_to_link(len, buf, sender_interf);
+			continue;
 		}
 		// Process ARP packet
 		else if (eth_hdr->ethr_type == htons(ETHERTYPE_ARP)) {
@@ -205,20 +206,22 @@ int main(int argc, char *argv[])
 				// Ignore the packet if the dest ip doesn't match with its ip
 				if (arphdr->tprotoa != recv_interf_ip_bin) {
 					printf("Dropped packet! ARP packet IP doesn't match.\n");
+					printf("Target IP: %x, Interface IP: %x\n", arphdr->tprotoa, recv_interf_ip_bin);
+					
 					continue;
 				}
 				
 				/* Modify packet and send ARP Reply*/
 				// Modify Ethernet
-				fill_ethernet_header(eth_hdr, eth_hdr->ethr_shost, recv_interf_mac, ETHERTYPE_ARP);
+				uint8_t dest_mac[6];
+				memmove(dest_mac, arphdr->shwa, MAC_LENGTH);
+				fill_ethernet_header(eth_hdr, dest_mac, recv_interf_mac, ETHERTYPE_ARP);
 
 				// Modify ARP
 				uint32_t host_ip = arphdr->sprotoa;
-				uint8_t host_mac[6];
-				memmove(host_mac, arphdr->shwa, MAC_LENGTH);
 
 				fill_arp_header(arphdr, 1, ETHERTYPE_IPV4, MAC_LENGTH, IP_LENGTH,
-				2, recv_interf_mac, recv_interf_ip_bin, host_mac, host_ip);
+				2, recv_interf_mac, recv_interf_ip_bin, dest_mac, host_ip);
 
 				// Send the packet
 				send_to_link(len, buf, recv_interf);
@@ -234,10 +237,10 @@ int main(int argc, char *argv[])
 				}
 
 				// Check if there is a packet in queue waiting for this ARP reply
-				if (!queue_empty(router_queue)) {
+				while (!queue_empty(router_queue)) {
 					char *queued_packet = queue_deq(router_queue);
 					struct ether_hdr *queued_eth_hdr = (struct ether_hdr *)queued_packet;
-					struct ip_hdr *queued_iphdr = (struct ip_hdr *)(queued_packet + sizeof(struct ether_hdr));
+					struct ip_hdr *queued_iphdr = (struct ip_hdr *)((char *)queued_packet + sizeof(struct ether_hdr));
 
 					/* Now the IPv4 packet can be transmitted */
 					struct route_table_entry *route_entry = find_route(rtable_tree, queued_iphdr->dest_addr, rtable);
@@ -252,6 +255,7 @@ int main(int argc, char *argv[])
 					
 					send_to_link(ntohs(queued_iphdr->tot_len) + sizeof(struct ether_hdr), queued_packet, route_entry->interface);
 					free(queued_packet);
+					continue;
 				}
 			}
 		}
@@ -326,9 +330,6 @@ void* create_icmp_response(void* ipv4_pkt, struct route_table_entry *rtable_entr
 	inet_pton(AF_INET, get_interface_ip(sender_interf), &sender_interf_ip);
 	fill_ip_header(new_ip_hdr, 5, 4, 0, sizeof(struct ip_hdr) + sizeof(struct icmp_hdr) + 8, 4, 0, 64, 1, 0, sender_interf_ip, old_ip_hdr->source_addr);
 	new_ip_hdr->checksum = htons(checksum((uint16_t *)new_ip_hdr, sizeof(struct ip_hdr)));
-
-	printf("Ip fields: src: %x, dst: %x, proto: %d, header_length: %d\n", new_ip_hdr->source_addr, new_ip_hdr->dest_addr, new_ip_hdr->proto, ntohs(new_ip_hdr->tot_len));
-	printf("Size of struct ip_hdr: %lu\n", sizeof(struct ip_hdr));
 
 	// Set icmp header
 	struct icmp_hdr *new_icmp_hdr = (struct icmp_hdr *)(((uint8_t *)new_ip_hdr) + sizeof(struct ip_hdr));
