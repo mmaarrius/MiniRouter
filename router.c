@@ -343,6 +343,16 @@ void* create_icmp_response(void* ipv4_pkt, struct route_table_entry *rtable_entr
 	return (void *)new_icmp_pkt;
 }
 
+struct arp_table_entry *get_mac_entry(uint32_t given_ip, struct arp_table_entry *mac_table,
+								int mac_table_len) {
+	for (int i = 0; i < mac_table_len; i++) {
+		if (mac_table[i].ip == given_ip) {
+			return &mac_table[i];
+		}
+	}
+	return NULL;
+}
+
 
 
 
